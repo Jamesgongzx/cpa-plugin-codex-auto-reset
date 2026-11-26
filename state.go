@@ -52,7 +52,9 @@ func (s *stateStore) requestSaveLocked() {
 		s.scheduleSaveLocked(delay)
 		return
 	}
-	_ = s.saveNowLocked()
+	if err := s.saveNowLocked(s.state); err != nil {
+		s.scheduleSaveLocked(stateSyncPersistInterval)
+	}
 }
 
 func (s *stateStore) scheduleSaveLocked(delay time.Duration) {
@@ -62,21 +64,32 @@ func (s *stateStore) scheduleSaveLocked(delay time.Duration) {
 		defer s.mu.Unlock()
 		// Stop can lose to a callback already waiting for the lock.
 		if s.saveTimer == timer {
-			_ = s.saveNowLocked()
+			_ = s.saveNowLocked(s.state)
 		}
 	})
 	s.saveTimer = timer
 }
 
-// saveNowLocked publishes the latest state, including any pending update.
-func (s *stateStore) saveNowLocked() error {
-	if s.saveTimer != nil {
+// replaceStateLocked applies a management update only after saving it. A
+// pending retry always reads the live state, including when the update fails.
+func (s *stateStore) replaceStateLocked(state PluginState) error {
+	if err := s.saveNowLocked(&state); err != nil {
+		return err
+	}
+	*s.state = state
+	return nil
+}
+
+// saveNowLocked publishes state and keeps pending refreshes queued on failure.
+func (s *stateStore) saveNowLocked(state *PluginState) error {
+	pending := s.saveTimer != nil
+	if pending {
 		s.saveTimer.Stop()
 		s.saveTimer = nil
 	}
 	s.lastWrite = time.Now()
-	err := saveState(s.statePath, s.state)
-	if err != nil && !s.closed {
+	err := saveState(s.statePath, state)
+	if err != nil && pending && !s.closed {
 		s.scheduleSaveLocked(stateSyncPersistInterval)
 	}
 	return err
@@ -87,7 +100,7 @@ func (s *stateStore) flushAndClose() error {
 	defer s.mu.Unlock()
 	s.closed = true
 	if s.saveTimer != nil {
-		return s.saveNowLocked()
+		return s.saveNowLocked(s.state)
 	}
 	return nil
 }

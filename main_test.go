@@ -290,6 +290,59 @@ func TestSettingsSavePublishesAndCancelsPendingRefresh(t *testing.T) {
 	})
 }
 
+func TestFailedManagementSavePreservesPendingRefresh(t *testing.T) {
+	for _, tc := range []struct {
+		method, path, body string
+	}{
+		{http.MethodPut, "/settings", `{"refresh_interval":"4h","enabled_accounts":[]}`},
+		{http.MethodPost, "/import", `{"config":{"refresh_interval":"4h"},"accounts":{"imported":{"auth_id":"imported"}}}`},
+	} {
+		t.Run(tc.path[1:], func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "state.json")
+				cfg := DefaultConfig()
+				h := newManagementHandlers(&PluginState{Config: cfg, Accounts: map[string]AccountRuntime{}}, path, nil)
+				defer h.flushAndClose()
+				logs := newLogRing(10)
+				resetB := time.Now().Add(2 * time.Hour)
+				refreshForPersistenceTest(h, logs, "index-a", time.Now().Add(time.Hour))
+				refreshForPersistenceTest(h, logs, "index-b", resetB)
+
+				if err := os.Mkdir(path+".tmp", 0o700); err != nil {
+					t.Fatal(err)
+				}
+				status, body, _ := h.handle(tc.method, tc.path, nil, []byte(tc.body))
+				if status != http.StatusInternalServerError {
+					t.Fatalf("write failure returned %d %s, want 500", status, body)
+				}
+				if err := os.Remove(path + ".tmp"); err != nil {
+					t.Fatal(err)
+				}
+
+				check := func(stage string, state *PluginState) {
+					t.Helper()
+					if got := state.Config.RefreshInterval; got != cfg.RefreshInterval {
+						t.Errorf("%s refresh interval = %v, want %v", stage, got, cfg.RefreshInterval)
+					}
+					if got := state.Accounts["index-b"].LastSnapshot.WeeklyResetAt; len(state.Accounts) != 2 || !got.Equal(resetB) {
+						t.Errorf("%s accounts = %+v, want the two original observations", stage, state.Accounts)
+					}
+				}
+				_, raw, _ := h.handle(http.MethodGet, "/export", nil, nil)
+				live, err := parseState(raw)
+				if err != nil {
+					t.Fatal(err)
+				}
+				check("shared state after rejection", live)
+
+				time.Sleep(stateSyncPersistInterval)
+				synctest.Wait()
+				check("retried write", readPersistedState(t, path))
+			})
+		})
+	}
+}
+
 func TestPluginLifecycleFlushesInFlightRefresh(t *testing.T) {
 	for _, mode := range []string{"shutdown", "same path", "new path"} {
 		t.Run(mode, func(t *testing.T) {

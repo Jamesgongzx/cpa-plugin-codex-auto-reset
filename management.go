@@ -331,8 +331,9 @@ func (h *managementHandlers) putSettings(body []byte) (int, []byte) {
 	}
 	// state_dir is operator-only (config_yaml); a UI save must not drop it.
 	cfg.StateDir = h.state.Config.StateDir
-	h.state.Config = cfg
-	err := h.saveNowLocked()
+	next := *h.state
+	next.Config = cfg
+	err := h.replaceStateLocked(next)
 	h.mu.Unlock()
 	if err != nil {
 		return jsonStatus(http.StatusInternalServerError, map[string]any{"error": err.Error()})
@@ -411,9 +412,10 @@ func (h *managementHandlers) importState(body []byte) (int, []byte) {
 		h.mu.Unlock()
 		return jsonStatus(http.StatusServiceUnavailable, map[string]any{"error": "state store closed"})
 	}
-	h.state.Config = s.Config
-	h.state.Accounts = s.Accounts
-	err := h.saveNowLocked()
+	next := *h.state
+	next.Config = s.Config
+	next.Accounts = s.Accounts
+	err := h.replaceStateLocked(next)
 	h.mu.Unlock()
 	if err != nil {
 		return jsonStatus(http.StatusInternalServerError, map[string]any{"error": err.Error()})

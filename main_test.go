@@ -361,6 +361,46 @@ func TestPluginLifecycleFlushesInFlightRefresh(t *testing.T) {
 	}
 }
 
+func TestManualTriggersUnavailableDuringWorkerReplacement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "state.json")
+		h := newManagementHandlers(&PluginState{Config: DefaultConfig(), Accounts: map[string]AccountRuntime{}}, path, nil)
+		h.OnSettingsChanged = h.restartWorkerFromState
+		client := &gatedRefreshClient{
+			metadataClient: persistenceTestClient(time.Now().Add(time.Hour)),
+			entered:        make(chan struct{}),
+			release:        make(chan struct{}),
+		}
+		w := NewWorker(DefaultConfig(), []string{"index-a"}, func(string) (CodexCredentials, ResetClient, error) {
+			return CodexCredentials{}, client, nil
+		}, time.Now)
+		h.startWorker(w)
+		globalHandlers.Store(h)
+		defer cliproxyPluginShutdown()
+		<-client.entered
+
+		finished := make(chan int, 1)
+		go func() {
+			status, _ := h.putSettings([]byte(`{"enabled_accounts":[]}`))
+			finished <- status
+		}()
+		<-w.stopCh
+		for _, route := range []string{"/check", "/check/all", "/reset"} {
+			status, body, _ := h.handle(http.MethodPost, route, nil, []byte(`{"auth_index":"index-a"}`))
+			if status != http.StatusServiceUnavailable {
+				t.Errorf("%s during replacement = %d %s, want 503", route, status, body)
+			}
+		}
+		close(client.release)
+		if status := <-finished; status != http.StatusOK {
+			t.Fatalf("settings save returned %d", status)
+		}
+		if status, _, _ := h.handle(http.MethodPost, "/check/all", nil, nil); status != http.StatusOK {
+			t.Errorf("check all after replacement = %d, want 200", status)
+		}
+	})
+}
+
 func persistenceTestClient(reset time.Time) *metadataClient {
 	return &metadataClient{usage: Snapshot{
 		WeeklyPct: 9, WeeklyResetAt: reset, WeeklyWindowSeconds: 604800, WeeklyObservedAt: time.Now(),

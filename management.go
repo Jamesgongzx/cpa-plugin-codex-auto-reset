@@ -99,11 +99,14 @@ func (h *managementHandlers) handle(method, rawPath string, headers http.Header,
 		st, b := h.checkOne(body)
 		return st, b, "application/json"
 	case method == http.MethodPost && path == "/check/all":
-		if worker := h.currentWorker(); worker != nil {
-			if err := worker.TriggerCheck(""); err != nil {
-				st, b := jsonStatus(http.StatusBadGateway, map[string]any{"error": err.Error()})
-				return st, b, "application/json"
-			}
+		worker := h.currentWorker()
+		if worker == nil {
+			st, b := jsonStatus(http.StatusServiceUnavailable, map[string]any{"error": "worker not running"})
+			return st, b, "application/json"
+		}
+		if err := worker.TriggerCheck(""); err != nil {
+			st, b := jsonStatus(http.StatusBadGateway, map[string]any{"error": err.Error()})
+			return st, b, "application/json"
 		}
 		st, b := jsonOK(map[string]any{"triggered": "all"})
 		return st, b, "application/json"
@@ -360,10 +363,12 @@ func (h *managementHandlers) checkOne(body []byte) (int, []byte) {
 		AuthIndex string `json:"auth_index"`
 	}
 	_ = json.Unmarshal(body, &req)
-	if worker := h.currentWorker(); worker != nil {
-		if err := worker.TriggerCheck(req.AuthIndex); err != nil {
-			return jsonStatus(http.StatusNotFound, map[string]any{"error": err.Error()})
-		}
+	worker := h.currentWorker()
+	if worker == nil {
+		return jsonStatus(http.StatusServiceUnavailable, map[string]any{"error": "worker not running"})
+	}
+	if err := worker.TriggerCheck(req.AuthIndex); err != nil {
+		return jsonStatus(http.StatusNotFound, map[string]any{"error": err.Error()})
 	}
 	return jsonOK(map[string]any{"triggered": req.AuthIndex})
 }
@@ -375,10 +380,12 @@ func (h *managementHandlers) resetOne(body []byte) (int, []byte) {
 	if err := json.Unmarshal(body, &req); err != nil || req.AuthIndex == "" {
 		return jsonStatus(http.StatusBadRequest, map[string]any{"error": "auth_index required"})
 	}
-	if worker := h.currentWorker(); worker != nil {
-		if err := worker.ForceConfirm(req.AuthIndex); err != nil {
-			return jsonStatus(http.StatusNotFound, map[string]any{"error": err.Error()})
-		}
+	worker := h.currentWorker()
+	if worker == nil {
+		return jsonStatus(http.StatusServiceUnavailable, map[string]any{"error": "worker not running"})
+	}
+	if err := worker.ForceConfirm(req.AuthIndex); err != nil {
+		return jsonStatus(http.StatusNotFound, map[string]any{"error": err.Error()})
 	}
 	return jsonOK(map[string]any{"forced": req.AuthIndex})
 }

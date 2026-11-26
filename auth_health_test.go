@@ -301,10 +301,11 @@ func TestHealthFailureDoesNotDisableResetConfiguration(t *testing.T) {
 				t.Fatalf("diagnostics stopped reset configuration: %v", err)
 			}
 			t.Cleanup(cliproxyPluginShutdown)
-			if globalWorker == nil {
+			h := globalHandlers.Load()
+			if h == nil || h.currentWorker() == nil {
 				t.Fatal("reset worker was not started")
 			}
-			_, b := globalHandlers.statusJSON()
+			_, b := h.statusJSON()
 			var status struct {
 				AuthHealth struct {
 					Running   bool   `json:"running"`
@@ -341,7 +342,7 @@ func TestHealthFailureDoesNotDisableResetConfiguration(t *testing.T) {
 			if err := configurePluginWithMigration(raw, func(string) {}, filepath.Join(root, "absent-legacy-state.json")); err != nil {
 				t.Fatalf("repair reconfiguration failed: %v", err)
 			}
-			if globalHandlers.health == nil || globalHandlers.healthUnavailable {
+			if h := globalHandlers.Load(); h == nil || h.health == nil || h.healthUnavailable {
 				t.Fatal("health monitor did not recover after repair")
 			}
 		})

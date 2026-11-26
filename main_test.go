@@ -1,10 +1,14 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
+	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
@@ -192,9 +196,8 @@ func TestManagementResponseHeaders_HTMLIsUncacheable(t *testing.T) {
 }
 
 func TestAfterVerifiedReset_ClearsCoreCooldownOnlyAfterSuccess(t *testing.T) {
-	oldFn, oldState := resetRoutingCooldown, globalState
-	t.Cleanup(func() { resetRoutingCooldown = oldFn; globalState = oldState })
-	globalState = &PluginState{Accounts: map[string]AccountRuntime{}}
+	oldFn := resetRoutingCooldown
+	t.Cleanup(func() { resetRoutingCooldown = oldFn })
 
 	var calls []string
 	resetRoutingCooldown = func(authID string) (pluginapi.HostRoutingResetCooldownResponse, error) {
@@ -222,9 +225,8 @@ func TestAfterVerifiedReset_ClearsCoreCooldownOnlyAfterSuccess(t *testing.T) {
 }
 
 func TestAfterVerifiedReset_LogsWarningWhenHostDoesNotSupportIt(t *testing.T) {
-	oldFn, oldState := resetRoutingCooldown, globalState
-	t.Cleanup(func() { resetRoutingCooldown = oldFn; globalState = oldState })
-	globalState = &PluginState{Accounts: map[string]AccountRuntime{}}
+	oldFn := resetRoutingCooldown
+	t.Cleanup(func() { resetRoutingCooldown = oldFn })
 	resetRoutingCooldown = func(string) (pluginapi.HostRoutingResetCooldownResponse, error) {
 		return pluginapi.HostRoutingResetCooldownResponse{}, errors.New("unsupported host callback")
 	}
@@ -238,4 +240,171 @@ func TestAfterVerifiedReset_LogsWarningWhenHostDoesNotSupportIt(t *testing.T) {
 	if !strings.Contains(entries[0].Message, "cooldown") {
 		t.Fatalf("warning should mention cooldown: %q", entries[0].Message)
 	}
+}
+
+func TestStateSyncPersistsFinalRefreshInBurst(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "state.json")
+		h := newManagementHandlers(&PluginState{Accounts: map[string]AccountRuntime{}}, path, nil)
+		defer h.flushAndClose()
+		logs := newLogRing(10)
+		now := time.Now()
+		resets := map[string]time.Time{"index-a": now.Add(time.Hour), "index-b": now.Add(2 * time.Hour)}
+		for _, id := range []string{"index-a", "index-b"} {
+			refreshForPersistenceTest(h, logs, id, resets[id])
+		}
+		persisted := readPersistedState(t, path)
+		if _, ok := persisted.Accounts["index-b"]; ok {
+			t.Fatal("the second refresh must be coalesced into a trailing write")
+		}
+		// No other account or lifecycle event should be needed to publish index-b.
+		time.Sleep(stateSyncPersistInterval)
+		synctest.Wait()
+		saved := readPersistedState(t, path)
+		for id, want := range resets {
+			if got := saved.Accounts[id].LastSnapshot.WeeklyResetAt; !got.Equal(want) {
+				t.Errorf("persisted weekly reset for %s = %v, want %v", id, got, want)
+			}
+		}
+	})
+}
+
+func TestSettingsSavePublishesAndCancelsPendingRefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "state.json")
+		h := newManagementHandlers(&PluginState{Config: DefaultConfig(), Accounts: map[string]AccountRuntime{}}, path, nil)
+		defer h.flushAndClose()
+		logs := newLogRing(10)
+		resetA, resetB := time.Now().Add(time.Hour), time.Now().Add(2*time.Hour)
+		refreshForPersistenceTest(h, logs, "index-a", resetA)
+		refreshForPersistenceTest(h, logs, "index-b", resetB)
+		status, body := h.putSettings([]byte(`{"refresh_interval":"4h","enabled_accounts":[]}`))
+		if status != http.StatusOK {
+			t.Fatalf("settings save returned %d: %s", status, body)
+		}
+		saved := readPersistedState(t, path)
+		if saved.Config.RefreshInterval != 4*time.Hour || !saved.Accounts["index-b"].LastSnapshot.WeeklyResetAt.Equal(resetB) {
+			t.Fatalf("settings save missed the pending refresh or config: %+v", saved)
+		}
+		assertNoLaterStateWrite(t, path)
+	})
+}
+
+func TestPluginLifecycleFlushesInFlightRefresh(t *testing.T) {
+	for _, mode := range []string{"shutdown", "same path", "new path"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				root := t.TempDir()
+				path := filepath.Join(root, "state.json")
+				h := newManagementHandlers(&PluginState{Config: DefaultConfig(), Accounts: map[string]AccountRuntime{}}, path, nil)
+				defer cliproxyPluginShutdown()
+				resetB := time.Now().Add(2 * time.Hour)
+				client := &gatedRefreshClient{
+					metadataClient: persistenceTestClient(resetB),
+					entered:        make(chan struct{}),
+					release:        make(chan struct{}),
+				}
+				refreshForPersistenceTest(h, newLogRing(10), "index-a", time.Now().Add(time.Hour))
+				w := NewWorker(DefaultConfig(), []string{"index-b"}, func(string) (CodexCredentials, ResetClient, error) {
+					return CodexCredentials{}, client, nil
+				}, time.Now)
+				h.startWorker(w)
+				globalHandlers.Store(h)
+				<-client.entered
+
+				dir := root
+				if mode == "new path" {
+					dir = t.TempDir()
+				}
+				raw, err := json.Marshal(lifecycleRequest{ConfigYAML: []byte("state_dir: " + dir + "\nenabled_accounts: []\n")})
+				if err != nil {
+					t.Fatal(err)
+				}
+				finished := make(chan error, 1)
+				go func() {
+					if mode == "shutdown" {
+						cliproxyPluginShutdown()
+						finished <- nil
+					} else {
+						finished <- configurePluginWithMigration(raw, func(string) {}, filepath.Join(root, "absent-legacy.json"))
+					}
+				}()
+				<-w.stopCh
+				close(client.release)
+				if err := <-finished; err != nil {
+					t.Fatal(err)
+				}
+				saved := readPersistedState(t, path)
+				if got := saved.Accounts["index-b"].LastSnapshot.WeeklyResetAt; !got.Equal(resetB) {
+					t.Fatalf("persisted weekly reset after %s = %v, want %v", mode, got, resetB)
+				}
+				if status, _ := h.putSettings([]byte(`{}`)); status != http.StatusServiceUnavailable {
+					t.Fatalf("retired handler accepted a settings save: %d", status)
+				}
+				if mode == "same path" {
+					reloaded := globalHandlers.Load()
+					reloaded.mu.Lock()
+					got := reloaded.state.Accounts["index-b"].LastSnapshot.WeeklyResetAt
+					reloaded.mu.Unlock()
+					if !got.Equal(resetB) {
+						t.Fatalf("reloaded weekly reset = %v, want %v", got, resetB)
+					}
+				}
+				assertNoLaterStateWrite(t, path)
+				if mode == "new path" {
+					if _, err := os.Stat(filepath.Join(dir, "state.json")); !os.IsNotExist(err) {
+						t.Fatalf("old work wrote to the new state path: %v", err)
+					}
+				}
+			})
+		})
+	}
+}
+
+func persistenceTestClient(reset time.Time) *metadataClient {
+	return &metadataClient{usage: Snapshot{
+		WeeklyPct: 9, WeeklyResetAt: reset, WeeklyWindowSeconds: 604800, WeeklyObservedAt: time.Now(),
+	}}
+}
+
+type gatedRefreshClient struct {
+	*metadataClient
+	entered, release chan struct{}
+}
+
+func (c *gatedRefreshClient) GetUsage(creds CodexCredentials) (Snapshot, error) {
+	close(c.entered)
+	<-c.release
+	return c.metadataClient.GetUsage(creds)
+}
+
+func refreshForPersistenceTest(h *managementHandlers, logs *logRing, id string, reset time.Time) {
+	fsm := NewAccountFSM(id, CodexCredentials{}, DefaultConfig(), persistenceTestClient(reset), time.Now, nil)
+	fsm.Step()
+	h.syncFSM(logs, id, fsm)
+}
+
+func assertNoLaterStateWrite(t *testing.T, path string) {
+	t.Helper()
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(stateSyncPersistInterval)
+	synctest.Wait()
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("canceled timer wrote the state file: %v", err)
+	}
+}
+
+func readPersistedState(t *testing.T, path string) *PluginState {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, err := parseState(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return saved
 }

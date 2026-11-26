@@ -120,6 +120,12 @@ migration from older locations; superseded files are kept as `.migrated`):
    (Windows `%APPDATA%`, Linux `~/.config`). **Ephemeral inside containers**
    unless that path is volume-mounted.
 
+Account refreshes publish at most once every five seconds. If several
+refreshes finish in that interval, a scheduled write publishes the latest
+state for every account, even if no more refreshes run. A settings save or
+import writes immediately. Shutdown or reconfiguration flushes any pending
+changes before retiring the current state path.
+
 The plugin also keeps a one-generation backup (`state.json.bak`, refreshed on
 every successful load) and, if the main file is ever corrupt, quarantines the
 original bytes as `state.json.corrupt-<timestamp>` before recovering from the

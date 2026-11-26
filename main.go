@@ -67,20 +67,11 @@ import (
 )
 
 var (
-	hostAPI        atomic.Pointer[C.cliproxy_host_api]
-	pluginStateMu  sync.Mutex
-	globalState    = &PluginState{Accounts: map[string]AccountRuntime{}}
-	globalWorker   *Worker
-	globalHandlers *managementHandlers
-	// globalStatePath is the state file resolved once per boot in
-	// configurePlugin (explicit state_dir > CPA auth dir > OS user-config
-	// dir). All saves go through it so reconfigure cannot split state
-	// across locations.
-	globalStatePath       string
-	globalHealthLifecycle sync.Mutex
-	globalHealthStore     atomic.Pointer[healthStore]
-	globalHealthMonitor   *healthMonitor
-	pluginVersion         = "0.1.15-health.1"
+	hostAPI           atomic.Pointer[C.cliproxy_host_api]
+	pluginLifecycleMu sync.Mutex
+	globalHandlers    atomic.Pointer[managementHandlers]
+	globalHealthStore atomic.Pointer[healthStore]
+	pluginVersion     = "0.1.15-health.1"
 )
 
 func main() {}
@@ -130,22 +121,10 @@ func cliproxyPluginFree(ptr unsafe.Pointer, len C.size_t) {
 
 //export cliproxyPluginShutdown
 func cliproxyPluginShutdown() {
-	globalHealthLifecycle.Lock()
-	defer globalHealthLifecycle.Unlock()
-	pluginStateMu.Lock()
-	w := globalWorker
-	pluginStateMu.Unlock()
-	if w != nil {
-		w.Stop()
-	}
-	pluginStateMu.Lock()
-	m := globalHealthMonitor
-	globalHealthMonitor = nil
+	pluginLifecycleMu.Lock()
+	defer pluginLifecycleMu.Unlock()
+	stopPlugin()
 	globalHealthStore.Store(nil)
-	pluginStateMu.Unlock()
-	if m != nil {
-		m.stopAndWait()
-	}
 }
 
 func writeResponse(response *C.cliproxy_buffer, raw []byte) {
@@ -282,8 +261,8 @@ func configurePlugin(raw []byte) error {
 // Migration paths are supplied by the caller, which also allows isolated
 // synthetic configuration tests without touching the user's home directory.
 func configurePluginWithMigration(raw []byte, migrateLegacy func(string), previousStatePath string) error {
-	globalHealthLifecycle.Lock()
-	defer globalHealthLifecycle.Unlock()
+	pluginLifecycleMu.Lock()
+	defer pluginLifecycleMu.Unlock()
 	var req lifecycleRequest
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &req); err != nil {
@@ -299,9 +278,6 @@ func configurePluginWithMigration(raw []byte, migrateLegacy func(string), previo
 		cfg = parsed
 	}
 
-	pluginStateMu.Lock()
-	defer pluginStateMu.Unlock()
-
 	// Resolve the state location ONCE per boot, most-durable first (see
 	// resolveStatePath). Container deployments volume-mount CPA's auth dir
 	// but rarely the OS user-config dir, so keying state off the auth dir is
@@ -309,7 +285,8 @@ func configurePluginWithMigration(raw []byte, migrateLegacy func(string), previo
 	yamlStateDir := strings.TrimSpace(cfg.StateDir)
 	authEntries, authListErr := listAuthsViaHost()
 	statePath := resolveStatePath(yamlStateDir, authEntries)
-	globalStatePath = statePath
+	// Flush the previous state before migrating or loading either path.
+	stopPlugin()
 	// Forward migrations from superseded locations. Each runs at most once;
 	// sources are kept as .migrated, never destroyed.
 	migrateLegacy(statePath)                       // pre-0.1.7 CWD-relative file
@@ -332,15 +309,10 @@ func configurePluginWithMigration(raw []byte, migrateLegacy func(string), previo
 	if yamlStateDir != "" {
 		cfg.StateDir = yamlStateDir
 	}
-	globalState = loaded
-	globalState.Config = cfg
+	loaded.Config = cfg
 
 	// The monitor has a separate lifecycle from the reset worker, so changing
 	// enrollment cannot duplicate a monitor or change health-check coverage.
-	if globalHealthMonitor != nil {
-		globalHealthMonitor.stopAndWait()
-		globalHealthMonitor = nil
-	}
 	healthDir := filepath.Join(filepath.Dir(statePath), "auth-health")
 	store := globalHealthStore.Load()
 	var healthErr error
@@ -356,17 +328,10 @@ func configurePluginWithMigration(raw []byte, migrateLegacy func(string), previo
 	} else {
 		globalHealthStore.Store(store)
 		monitor = newHealthMonitor(store, listCodexAuthIDs, rawHostCredsLoader)
-		globalHealthMonitor = monitor
 		go monitor.run()
 	}
 
-	// Stop any prior worker, start a fresh one with the resolved config + accounts.
-	if globalWorker != nil {
-		globalWorker.Stop()
-	}
-	enabled := cfg.EnabledAccounts
-	globalWorker = NewWorker(cfg, enabled, hostCredsLoader, time.Now)
-	globalWorker.AccountEnumerator = listCodexAuthIndexes
+	w := NewWorker(cfg, cfg.EnabledAccounts, hostCredsLoader, time.Now)
 	// Always announce the state location and load source — on FIRST load too,
 	// not just reconfigure — so operators know what to back up / volume-mount.
 	loadLevel := "info"
@@ -375,111 +340,115 @@ func configurePluginWithMigration(raw []byte, migrateLegacy func(string), previo
 	} else if strings.Contains(source, "corrupt") {
 		loadLevel = "warn"
 	}
-	globalWorker.Logs().append(LogEntry{
+	w.Logs().append(LogEntry{
 		Timestamp: time.Now(), Level: loadLevel, Scope: "system",
 		Message: "state file: " + statePath + " (loaded: " + source + ")",
 	})
 	if authListErr != nil {
-		globalWorker.Logs().append(LogEntry{
+		w.Logs().append(LogEntry{
 			Timestamp: time.Now(), Level: "warn", Scope: "system",
 			Message: "auth list for state-dir derivation failed: " + authListErr.Error() + "; state may not survive container recreates",
 		})
 	}
 	// Restore persisted logs into the ring so they survive CPA restarts.
 	if len(loaded.Logs) > 0 {
-		globalWorker.Logs().load(loaded.Logs)
+		w.Logs().load(loaded.Logs)
 	}
 	// Backfill reset history from logs if not already in ResetHistory.
 	// This ensures past resets (from before the history feature existed)
 	// are counted in the statistics panel.
 	backfillResetHistoryFromLogs(loaded)
-	// Wire StateSync so the management UI sees live FSM state and a restart
-	// resumes mid-cycle. Debounce persistence: only write to disk at most every
-	// stateSyncPersistInterval to avoid hammering the file on tight retry loops.
-	globalWorker.StateSync = func(authID string, fsm *AccountFSM) {
-		rec := syncFSMIntoGlobalState(globalWorker.Logs(), authID, fsm)
-		afterVerifiedReset(globalWorker.Logs(), authID, rec)
-		debouncedSaveState(statePath)
-	}
-	go globalWorker.Run()
-
-	if globalHandlers == nil {
-		globalHandlers = newManagementHandlers(globalState, statePath, globalWorker)
-	} else {
-		globalHandlers.state = globalState
-		globalHandlers.statePath = statePath
-		globalHandlers.worker = globalWorker
-	}
-	globalHandlers.mu.Lock()
-	globalHandlers.health = monitor
-	globalHandlers.healthUnavailable = healthErr != nil
-	globalHandlers.mu.Unlock()
-	globalHandlers.lister = listCodexAccountsForUI
-	globalHandlers.OnSettingsChanged = restartWorkerFromState
+	h := newManagementHandlers(loaded, statePath, nil)
+	h.health = monitor
+	h.healthUnavailable = healthErr != nil
+	h.lister = listCodexAccountsForUI
+	h.OnSettingsChanged = h.restartWorkerFromState
+	h.startWorker(w)
+	globalHandlers.Store(h)
 	return nil
 }
 
-// restartWorkerFromState stops the current worker (if any) and starts a fresh
-// one using the current globalState.Config. Called on plugin load AND on every
-// PUT /settings so config changes (enabled_accounts, refresh_interval) take
-// effect immediately instead of requiring a plugin reload.
-func restartWorkerFromState() {
-	pluginStateMu.Lock()
-	defer pluginStateMu.Unlock()
-	if globalWorker != nil {
-		globalWorker.Stop()
+// stopPlugin retires the current state path while holding pluginLifecycleMu.
+func stopPlugin() {
+	h := globalHandlers.Swap(nil)
+	if h == nil {
+		return
 	}
-	cfg := globalState.Config
-	w := NewWorker(cfg, cfg.EnabledAccounts, hostCredsLoader, time.Now)
-	w.AccountEnumerator = listCodexAuthIndexes
-	// Carry over existing logs so a settings-change restart doesn't lose them.
-	if globalWorker != nil {
-		w.Logs().load(globalWorker.Logs().all())
-	} else if len(globalState.Logs) > 0 {
-		w.Logs().load(globalState.Logs)
+	h.stopWorker()
+	if err := h.flushAndClose(); err != nil {
+		fmt.Fprintf(os.Stderr, "codex-auto-reset: flush state: %v\n", err)
 	}
-	w.StateSync = func(authID string, fsm *AccountFSM) {
-		rec := syncFSMIntoGlobalState(w.Logs(), authID, fsm)
-		afterVerifiedReset(w.Logs(), authID, rec)
-		if globalStatePath == "" {
-			globalStatePath = defaultStatePath() // defensive: never expected
-		}
-		debouncedSaveState(globalStatePath)
+	if h.health != nil {
+		h.health.stopAndWait()
 	}
-	globalWorker = w
-	if globalHandlers != nil {
-		globalHandlers.worker = w
-	}
-	go w.Run()
 }
 
-// syncFSMIntoGlobalState mirrors one FSM snapshot into the persisted state and
-// returns a pending reset-history record (if the step completed a cycle).
-// Returns the record to the caller so host-side post-reset work can run
-// outside pluginStateMu.
-func syncFSMIntoGlobalState(logs *logRing, authID string, fsm *AccountFSM) *ResetRecord {
-	pluginStateMu.Lock()
-	defer pluginStateMu.Unlock()
-	globalState.Accounts[authID] = AccountRuntime{
+// Worker lifecycles are serialized by pluginLifecycleMu. A joined worker
+// cannot publish a late snapshot after its replacement has started.
+func (h *managementHandlers) startWorker(w *Worker) {
+	w.AccountEnumerator = listCodexAuthIndexes
+	w.StateSync = func(authID string, fsm *AccountFSM) {
+		h.syncFSM(w.Logs(), authID, fsm)
+	}
+	done := make(chan struct{})
+	h.mu.Lock()
+	h.worker, h.workerDone = w, done
+	h.mu.Unlock()
+	go func() {
+		defer close(done)
+		w.Run()
+	}()
+}
+
+func (h *managementHandlers) stopWorker() *Worker {
+	h.mu.Lock()
+	w, done := h.worker, h.workerDone
+	h.worker, h.workerDone = nil, nil
+	h.mu.Unlock()
+	if w != nil {
+		w.Stop()
+		<-done
+	}
+	return w
+}
+
+// Applying new settings restarts the worker on the same state path.
+func (h *managementHandlers) restartWorkerFromState() {
+	pluginLifecycleMu.Lock()
+	defer pluginLifecycleMu.Unlock()
+	if globalHandlers.Load() != h {
+		return // Reconfiguration retired this handler.
+	}
+	prev := h.stopWorker()
+	h.mu.Lock()
+	cfg := h.state.Config
+	h.mu.Unlock()
+	w := NewWorker(cfg, cfg.EnabledAccounts, hostCredsLoader, time.Now)
+	w.Logs().load(prev.Logs().all())
+	h.startWorker(w)
+}
+
+// syncFSM mirrors the account, history and audit log into one snapshot.
+func (h *managementHandlers) syncFSM(logs *logRing, authID string, fsm *AccountFSM) {
+	account := AccountRuntime{
 		AuthID:       authID,
 		State:        fsm.State(),
 		NextWake:     fsm.NextWake(),
 		LastSnapshot: fsm.LastSnapshot(),
 	}
-	// Collect pending reset history from the FSM (set in stepVERIFYING,
-	// not cleared by Reset).
-	var rec *ResetRecord
-	if r := fsm.TakePendingHistory(); r != nil {
-		globalState.ResetHistory = append(globalState.ResetHistory, *r)
-		// Cap at 500 entries (FIFO).
-		if len(globalState.ResetHistory) > 500 {
-			globalState.ResetHistory = globalState.ResetHistory[len(globalState.ResetHistory)-500:]
+	rec := fsm.TakePendingHistory()
+	afterVerifiedReset(logs, authID, rec)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.state.Accounts[authID] = account
+	if rec != nil {
+		h.state.ResetHistory = append(h.state.ResetHistory, *rec)
+		if len(h.state.ResetHistory) > 500 {
+			h.state.ResetHistory = h.state.ResetHistory[len(h.state.ResetHistory)-500:]
 		}
-		rec = r
 	}
-	// Also sync logs to the persisted state.
-	globalState.Logs = logs.all()
-	return rec
+	h.state.Logs = logs.all()
+	h.requestSaveLocked()
 }
 
 // afterVerifiedReset clears CPA's own model/credential cooldown for an
@@ -502,9 +471,6 @@ func afterVerifiedReset(logs *logRing, authID string, rec *ResetRecord) {
 		entry.Message = fmt.Sprintf("reset verified; cleared CPA core routing cooldown for %d model(s)", len(resp.Models))
 	}
 	logs.append(entry)
-	pluginStateMu.Lock()
-	globalState.Logs = logs.all()
-	pluginStateMu.Unlock()
 }
 
 // resetRoutingCooldown is a variable so tests can stub the host ABI.
@@ -619,9 +585,7 @@ func handleManagementRequest(raw []byte) pluginapi.ManagementResponse {
 	if err := json.Unmarshal(raw, &req); err != nil {
 		return mgmtJSONResponse(http.StatusBadRequest, map[string]any{"error": "invalid management request: " + err.Error()})
 	}
-	pluginStateMu.Lock()
-	h := globalHandlers
-	pluginStateMu.Unlock()
+	h := globalHandlers.Load()
 	if h == nil {
 		return mgmtJSONResponse(http.StatusServiceUnavailable, map[string]any{"error": "plugin not configured"})
 	}
@@ -884,46 +848,6 @@ func collapseResetHistoryDuplicates(state *PluginState) {
 		deduped = append(deduped, r)
 	}
 	state.ResetHistory = deduped
-}
-
-// stateSyncPersistInterval bounds how often StateSync writes to disk. The
-// worker calls StateSync after every FSM step; without a debounce, a retry
-// storm (5 retries over ~48 min) or a fast IDLE patrol loop could write the
-// state file many times per second. 5s is well below any user-perceptible
-// latency while keeping disk writes bounded.
-const stateSyncPersistInterval = 5 * time.Second
-
-var (
-	lastStatePersistMu sync.Mutex
-	lastStatePersist   time.Time
-)
-
-// debouncedSaveState writes state to disk at most once per
-// stateSyncPersistInterval. Safe to call from the worker goroutine on every
-// FSM step. A final write on shutdown is handled by SaveStateNow.
-func debouncedSaveState(path string) {
-	lastStatePersistMu.Lock()
-	if time.Since(lastStatePersist) < stateSyncPersistInterval {
-		lastStatePersistMu.Unlock()
-		return
-	}
-	lastStatePersist = time.Now()
-	lastStatePersistMu.Unlock()
-	pluginStateMu.Lock()
-	snapshot := globalState
-	pluginStateMu.Unlock()
-	_ = saveState(path, snapshot)
-}
-
-// SaveStateNow forces an immediate persist (used on shutdown / reconfigure).
-func SaveStateNow(path string) error {
-	lastStatePersistMu.Lock()
-	lastStatePersist = time.Now()
-	lastStatePersistMu.Unlock()
-	pluginStateMu.Lock()
-	snapshot := globalState
-	pluginStateMu.Unlock()
-	return saveState(path, snapshot)
 }
 
 var _ = strings.TrimSpace

@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -29,10 +28,9 @@ type AccountOption struct {
 // routes from spec §9. The HTML resource page (Task 12) is rendered by
 // renderStatusHTML, called from the resource/status route.
 type managementHandlers struct {
-	mu                sync.Mutex
-	state             *PluginState
-	statePath         string
+	stateStore
 	worker            *Worker
+	workerDone        chan struct{}
 	health            *healthMonitor
 	healthUnavailable bool
 	lister            AccountLister // may be nil if host ABI not wired (tests)
@@ -40,7 +38,13 @@ type managementHandlers struct {
 }
 
 func newManagementHandlers(state *PluginState, statePath string, worker *Worker) *managementHandlers {
-	return &managementHandlers{state: state, statePath: statePath, worker: worker}
+	return &managementHandlers{stateStore: stateStore{state: state, statePath: statePath}, worker: worker}
+}
+
+func (h *managementHandlers) currentWorker() *Worker {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.worker
 }
 
 // resourceBasePath is the URL prefix under which CPA serves browser-navigable
@@ -95,8 +99,8 @@ func (h *managementHandlers) handle(method, rawPath string, headers http.Header,
 		st, b := h.checkOne(body)
 		return st, b, "application/json"
 	case method == http.MethodPost && path == "/check/all":
-		if h.worker != nil {
-			if err := h.worker.TriggerCheck(""); err != nil {
+		if worker := h.currentWorker(); worker != nil {
+			if err := worker.TriggerCheck(""); err != nil {
 				st, b := jsonStatus(http.StatusBadGateway, map[string]any{"error": err.Error()})
 				return st, b, "application/json"
 			}
@@ -145,12 +149,11 @@ func normalizePath(path string) string {
 func (h *managementHandlers) statusJSON() (int, []byte) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	// Deep-copy accounts so the JSON encoder doesn't race with the worker.
+	// Preserve empty collections as {} and [] in the status response.
 	accts := make(map[string]AccountRuntime, len(h.state.Accounts))
 	for k, v := range h.state.Accounts {
 		accts[k] = v
 	}
-	// Deep-copy reset history.
 	history := make([]ResetRecord, len(h.state.ResetHistory))
 	copy(history, h.state.ResetHistory)
 	out := map[string]any{
@@ -181,13 +184,14 @@ func (h *managementHandlers) debugUsage() (int, []byte, string) {
 		st, b := jsonStatus(http.StatusBadRequest, map[string]any{"error": "no enabled accounts"})
 		return st, b, "application/json"
 	}
-	if h.worker == nil {
+	worker := h.currentWorker()
+	if worker == nil {
 		st, b := jsonStatus(http.StatusServiceUnavailable, map[string]any{"error": "worker not running"})
 		return st, b, "application/json"
 	}
 	// Grab the first FSM's credentials + client.
 	var fsm *AccountFSM
-	h.worker.EachFSM(func(f *AccountFSM) {
+	worker.EachFSM(func(f *AccountFSM) {
 		if fsm == nil {
 			fsm = f
 		}
@@ -301,10 +305,7 @@ func (h *managementHandlers) putSettings(body []byte) (int, []byte) {
 		req.TriggerLeadTime = parsed.TriggerLeadTime.String()
 		req.EnabledAccounts = parsed.EnabledAccounts
 	}
-	h.mu.Lock()
-	// state_dir is operator-only (config_yaml); a UI save must not drop it.
-	cfg := Config{EnabledAccounts: req.EnabledAccounts, StateDir: h.state.Config.StateDir}
-	h.mu.Unlock()
+	cfg := Config{EnabledAccounts: req.EnabledAccounts}
 	if req.RefreshInterval != "" {
 		d, err := time.ParseDuration(req.RefreshInterval)
 		if err != nil {
@@ -321,9 +322,16 @@ func (h *managementHandlers) putSettings(body []byte) (int, []byte) {
 	}
 	cfg = normalizeConfig(cfg)
 	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return jsonStatus(http.StatusServiceUnavailable, map[string]any{"error": "state store closed"})
+	}
+	// state_dir is operator-only (config_yaml); a UI save must not drop it.
+	cfg.StateDir = h.state.Config.StateDir
 	h.state.Config = cfg
+	err := h.saveNowLocked()
 	h.mu.Unlock()
-	if err := saveState(h.statePath, h.state); err != nil {
+	if err != nil {
 		return jsonStatus(http.StatusInternalServerError, map[string]any{"error": err.Error()})
 	}
 	// Restart the worker so the new config (especially enabled_accounts and
@@ -341,8 +349,8 @@ func (h *managementHandlers) putSettings(body []byte) (int, []byte) {
 
 func (h *managementHandlers) logsJSON() (int, []byte) {
 	var entries []LogEntry
-	if h.worker != nil {
-		entries = h.worker.Logs().all()
+	if worker := h.currentWorker(); worker != nil {
+		entries = worker.Logs().all()
 	}
 	return jsonOK(map[string]any{"entries": entries})
 }
@@ -352,8 +360,8 @@ func (h *managementHandlers) checkOne(body []byte) (int, []byte) {
 		AuthIndex string `json:"auth_index"`
 	}
 	_ = json.Unmarshal(body, &req)
-	if h.worker != nil {
-		if err := h.worker.TriggerCheck(req.AuthIndex); err != nil {
+	if worker := h.currentWorker(); worker != nil {
+		if err := worker.TriggerCheck(req.AuthIndex); err != nil {
 			return jsonStatus(http.StatusNotFound, map[string]any{"error": err.Error()})
 		}
 	}
@@ -367,8 +375,8 @@ func (h *managementHandlers) resetOne(body []byte) (int, []byte) {
 	if err := json.Unmarshal(body, &req); err != nil || req.AuthIndex == "" {
 		return jsonStatus(http.StatusBadRequest, map[string]any{"error": "auth_index required"})
 	}
-	if h.worker != nil {
-		if err := h.worker.ForceConfirm(req.AuthIndex); err != nil {
+	if worker := h.currentWorker(); worker != nil {
+		if err := worker.ForceConfirm(req.AuthIndex); err != nil {
 			return jsonStatus(http.StatusNotFound, map[string]any{"error": err.Error()})
 		}
 	}
@@ -392,10 +400,15 @@ func (h *managementHandlers) importState(body []byte) (int, []byte) {
 		s.Accounts = map[string]AccountRuntime{}
 	}
 	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return jsonStatus(http.StatusServiceUnavailable, map[string]any{"error": "state store closed"})
+	}
 	h.state.Config = s.Config
 	h.state.Accounts = s.Accounts
+	err := h.saveNowLocked()
 	h.mu.Unlock()
-	if err := saveState(h.statePath, h.state); err != nil {
+	if err != nil {
 		return jsonStatus(http.StatusInternalServerError, map[string]any{"error": err.Error()})
 	}
 	return jsonOK(map[string]any{"imported": true})

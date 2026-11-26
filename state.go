@@ -5,14 +5,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 )
 
 // PluginState is the on-disk persistent shape. The plugin writes this to
-// <state-dir>/state.json after every meaningful change so a restart resumes
-// patrols and survives crashes without losing account state. Logs are
-// persisted here too so a CPA restart or worker crash doesn't lose the
-// audit trail.
+// <state-dir>/state.json to retain account state and the audit trail.
 type PluginState struct {
 	Config       Config                    `json:"config"`
 	Accounts     map[string]AccountRuntime `json:"accounts"`
@@ -28,6 +26,70 @@ type AccountRuntime struct {
 	NextWake     time.Time    `json:"next_wake"`
 	Attempt      ResetAttempt `json:"attempt,omitempty"`
 	LastSnapshot Snapshot     `json:"last_snapshot,omitempty"`
+}
+
+const stateSyncPersistInterval = 5 * time.Second
+
+// stateStore owns the live state and all writes to one configured path. Keep
+// the lock through encoding and rename so each write publishes a consistent
+// snapshot and consecutive writes cannot compete for the temporary file.
+type stateStore struct {
+	mu        sync.Mutex
+	state     *PluginState
+	statePath string
+	lastWrite time.Time
+	saveTimer *time.Timer
+	closed    bool
+}
+
+// requestSaveLocked writes immediately when the interval has elapsed.
+// Otherwise the first pending update schedules a single trailing write.
+func (s *stateStore) requestSaveLocked() {
+	if s.saveTimer != nil {
+		return
+	}
+	if delay := time.Until(s.lastWrite.Add(stateSyncPersistInterval)); delay > 0 {
+		s.scheduleSaveLocked(delay)
+		return
+	}
+	_ = s.saveNowLocked()
+}
+
+func (s *stateStore) scheduleSaveLocked(delay time.Duration) {
+	var timer *time.Timer
+	timer = time.AfterFunc(delay, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		// Stop can lose to a callback already waiting for the lock.
+		if s.saveTimer == timer {
+			_ = s.saveNowLocked()
+		}
+	})
+	s.saveTimer = timer
+}
+
+// saveNowLocked publishes the latest state, including any pending update.
+func (s *stateStore) saveNowLocked() error {
+	if s.saveTimer != nil {
+		s.saveTimer.Stop()
+		s.saveTimer = nil
+	}
+	s.lastWrite = time.Now()
+	err := saveState(s.statePath, s.state)
+	if err != nil && !s.closed {
+		s.scheduleSaveLocked(stateSyncPersistInterval)
+	}
+	return err
+}
+
+func (s *stateStore) flushAndClose() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closed = true
+	if s.saveTimer != nil {
+		return s.saveNowLocked()
+	}
+	return nil
 }
 
 // saveState writes state atomically: marshal → write to <path>.tmp → rename.

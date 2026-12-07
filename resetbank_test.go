@@ -55,7 +55,10 @@ func (f *fakeClient) ListCredits(CodexCredentials) (Snapshot, error) {
 
 func (f *fakeClient) GetUsage(CodexCredentials) (Snapshot, error) {
 	f.usageCalls++
-	return Snapshot{WeeklyPct: f.weeklyPct, AvailableCount: countAvail(mapToCredits(f.credits))}, nil
+	return Snapshot{
+		WeeklyPct: f.weeklyPct, AvailableCount: countAvail(mapToCredits(f.credits)),
+		GenerationWeeklyRemaining: floatPointer(float64(f.weeklyPct)), generationSeat: generationSeatStandard,
+	}, nil
 }
 
 func (f *fakeClient) Consume(_ CodexCredentials, rrid, cid string) (ConsumeResponse, error) {
@@ -334,8 +337,8 @@ func TestFSM_WrongCreditConsumed_DetectsMismatch(t *testing.T) {
 			"sooner": {ID: "sooner", Status: "available", ExpiresAt: E1},
 			"later":  {ID: "later", Status: "available", ExpiresAt: E2},
 		},
-		weeklyPct:     25,
-		consumeResp:   ConsumeResponse{Code: ConsumeCodeReset, WindowsReset: 2},
+		weeklyPct:      25,
+		consumeResp:    ConsumeResponse{Code: ConsumeCodeReset, WindowsReset: 2},
 		deductCreditID: "later", // server bug: deducts the wrong credit
 	}
 	clock := &fakeClock{t: E1.Add(-12 * time.Hour)}

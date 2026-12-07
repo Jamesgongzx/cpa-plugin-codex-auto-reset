@@ -1,0 +1,38 @@
+# Apply exact-time AutoRedeem decisions
+
+Status: active
+Owner: ai
+Category: tooling
+Created: 2026-12-06
+Updated: 2026-12-06
+Completed: none
+<!-- wiki-task-metadata-v1 {"document_id":"9d34884e-6ab1-46dd-a665-dc62db9eb4c6"} -->
+
+## Overview
+
+Use a fresh generation-quota check to decide whether to spend the pinned credit at the existing expiry confirmation. Premium redemption qualifies when quota restored is at least the fraction of a seven-day week by which it postpones the free reset. Compare the exact reset timestamp with confirmation time. A full account has no quota to restore. A Standard account qualifies at expiry below 100% weekly quota. Infer the seat from generation windows. A valid five-hour window identifies Standard. A valid weekly window with the other window explicitly null identifies Premium.
+
+Reuse the existing expiry trigger and consume/verify sequence. The policy has no dependency on model routing, another account's quota, or measured burn rate. Keep manual resets on the explicit operator path. Unknown evidence leaves the automatic credit unspent.
+
+## Decision
+
+- D-001 · Implementation approved. The user said “If equal, redeem” and then “Ok let’s do that exact minute.” Equality qualifies when there is quota to restore. The conversation established A 25%/3 days as redeem, B 50%/2 days as skip, C 75%/6 days as redeem, 10%/1 day as redeem, and 90%/6 days as skip.
+
+## Action items
+
+- A-001 · Implementation. Gate the existing automatic confirmation using fresh seat, remaining quota and precise reset time. Verify the five agreed scenarios, one minute on both sides of equality, full Standard/Premium, unknown evidence, credit pinning and manual behavior with fixtures.
+- A-002 · Verification. Review the exact source, run project tests and an isolated no-account smoke against the installed CLIProxyAPI host, then activate with the approved idle guard and rollback. Verify plugin version, live settings and protected model readiness without a real test redemption.
+
+## Delivery
+
+Integrate into AutoReset `main` and verify `origin/main`. Install the reviewed AutoReset artifact on the Mac through the existing CLIProxyAPI restart admission. Preserve current credential and runtime state. The private working area is `.shared/tasks/9d34884e-6ab1-46dd-a665-dc62db9eb4c6/work/`; this record is the retained reader for the unregistered project.
+
+## Documentation impact
+
+- Updated: `README.md` and this task record.
+
+## Verification
+
+- The old implementation failed the exact-minute scenarios and consumed credits for full or unverified seats. The focused policy fixtures, full Go suite, race suite and vet passed with the new gate.
+- The independent source review accepted the policy, pinning and retries, manual behavior, and persisted reset history. The first isolated smoke loaded all three plugins with zero accounts and zero provider calls.
+- Live activation requires the restart controller to accept the exact AutoReset artifact and its rollback predecessor. Keep the current host, router, account-authorization plugin and service configuration pinned during replacement.

@@ -25,6 +25,14 @@ type Credit struct {
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
+type generationSeat uint8
+
+const (
+	generationSeatUnknown generationSeat = iota
+	generationSeatStandard
+	generationSeatPremium
+)
+
 // Snapshot is a (credits, weekly %) pair captured at key moments during a
 // reset cycle: pre-reset confirmation, and post-reset verification.
 type Snapshot struct {
@@ -33,10 +41,11 @@ type Snapshot struct {
 	WeeklyPct      int       `json:"weekly_pct"`
 	CapturedAt     time.Time `json:"captured_at"`
 	// Weekly metadata is observed by the existing usage GET, independently of credits.
-	WeeklyResetAt             time.Time `json:"weekly_reset_at,omitzero"`
-	WeeklyWindowSeconds       int       `json:"weekly_window_seconds,omitempty"`
-	WeeklyObservedAt          time.Time `json:"weekly_observed_at,omitzero"`
-	GenerationWeeklyRemaining *float64  `json:"generation_weekly_remaining_pct,omitempty"`
+	WeeklyResetAt             time.Time      `json:"weekly_reset_at,omitzero"`
+	WeeklyWindowSeconds       int            `json:"weekly_window_seconds,omitempty"`
+	WeeklyObservedAt          time.Time      `json:"weekly_observed_at,omitzero"`
+	GenerationWeeklyRemaining *float64       `json:"generation_weekly_remaining_pct,omitempty"`
+	generationSeat            generationSeat // Fresh usage only.
 }
 
 func (s Snapshot) withUsage(usage Snapshot) Snapshot {

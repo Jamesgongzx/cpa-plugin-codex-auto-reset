@@ -71,7 +71,7 @@ var (
 	pluginLifecycleMu sync.Mutex
 	globalHandlers    atomic.Pointer[managementHandlers]
 	globalHealthStore atomic.Pointer[healthStore]
-	pluginVersion     = "0.1.15-health.1"
+	pluginVersion     = "0.1.18-exact-minute.1"
 )
 
 func main() {}

@@ -244,7 +244,7 @@ func (f *AccountFSM) stepIDLE() time.Time {
 	}
 	f.nextWake = wake
 	f.log("warn",
-		fmt.Sprintf("credit %s armed; will reset at %s (expiry in %s)", shortID(target.ID), T.Format("15:04:05"), target.ExpiresAt.Sub(now).Round(time.Minute)),
+		fmt.Sprintf("credit %s armed; will evaluate at %s (expiry in %s)", shortID(target.ID), T.Format("15:04:05"), target.ExpiresAt.Sub(now).Round(time.Minute)),
 		"sleep to trigger time", &wake,
 		map[string]any{"credit_id": target.ID, "T": T})
 	return wake
@@ -312,6 +312,16 @@ func (f *AccountFSM) stepCONFIRMING() time.Time {
 		return time.Time{}
 	}
 	snap = snap.withUsage(usage)
+	if !f.manualReset {
+		confirmedAt := f.now()
+		if reason := automaticResetSkipReason(usage, confirmedAt, target.ExpiresAt); reason != "" {
+			f.lastSnapshot = snap
+			f.state = StateDONE
+			f.log("info", "automatic reset skipped: "+reason, "return to patrol", nil,
+				map[string]any{"skipped_credit_id": target.ID, "weekly_remaining_pct": usage.GenerationWeeklyRemaining, "weekly_reset_at": usage.WeeklyResetAt})
+			return time.Time{}
+		}
+	}
 	f.attempt = ResetAttempt{
 		RedeemRequestID: uuid.NewString(),
 		TargetCreditID:  target.ID,
@@ -332,6 +342,33 @@ func (f *AccountFSM) stepCONFIRMING() time.Time {
 			"redeem_request_id": f.attempt.RedeemRequestID,
 		})
 	return f.now()
+}
+
+func automaticResetSkipReason(usage Snapshot, confirmedAt, expiresAt time.Time) string {
+	if !expiresAt.After(confirmedAt) {
+		return "target credit expired during confirmation"
+	}
+	remaining := usage.GenerationWeeklyRemaining
+	if remaining == nil || usage.generationSeat == generationSeatUnknown {
+		return "generation weekly quota or seat type unavailable"
+	}
+	if *remaining >= 100 {
+		return "generation weekly quota is full"
+	}
+	if usage.generationSeat == generationSeatPremium {
+		untilReset := usage.WeeklyResetAt.Sub(confirmedAt)
+		if untilReset <= 0 {
+			return "next free weekly reset could not be confirmed"
+		}
+		const week = 7 * 24 * time.Hour
+		// Compare weekly quota remaining to the fraction of the week before
+		// the free reset. Cross multiplication keeps the minute-aligned
+		// equality boundary exact for integer percentages.
+		if *remaining*float64(week) > 100*float64(untilReset) {
+			return "quota restored is smaller than the fraction of a week added"
+		}
+	}
+	return ""
 }
 
 func (f *AccountFSM) stepRESETTING() time.Time {

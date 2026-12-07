@@ -3,7 +3,6 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"math"
 	"time"
 )
 
@@ -132,7 +131,7 @@ func parseUsageResponse(raw []byte, now time.Time) (Snapshot, error) {
 		}
 	}
 
-	weeklyResetAt, weeklyWindowSeconds, weeklyObservedAt, remaining := routingWeeklyMetadata(doc, now)
+	weeklyResetAt, weeklyWindowSeconds, weeklyObservedAt, remaining, seat := generationWeeklyMetadata(doc, now)
 	return Snapshot{
 		AvailableCount:            availableCount,
 		WeeklyPct:                 weeklyPct,
@@ -141,17 +140,17 @@ func parseUsageResponse(raw []byte, now time.Time) (Snapshot, error) {
 		WeeklyWindowSeconds:       weeklyWindowSeconds,
 		WeeklyObservedAt:          weeklyObservedAt,
 		GenerationWeeklyRemaining: remaining,
+		generationSeat:            seat,
 	}, nil
 }
 
-// routingWeeklyMetadata retains only the generation quota's weekly window.
-// Code-review limits are a different allowance. This does not change the
-// existing weekly-percent parser or any reset transition or provider request.
-func routingWeeklyMetadata(doc map[string]any, now time.Time) (time.Time, int, time.Time, *float64) {
+// generationWeeklyMetadata reads the generation allowance separately from code review.
+func generationWeeklyMetadata(doc map[string]any, now time.Time) (time.Time, int, time.Time, *float64, generationSeat) {
 	rl, ok := getMapAny(doc, "rate_limit", "rateLimit")
 	if ok {
-		for _, key := range []string{"primary_window", "primaryWindow", "secondary_window", "secondaryWindow"} {
-			win, exists := getMapAny(rl, key)
+		windows := [2][2]string{{"primary_window", "primaryWindow"}, {"secondary_window", "secondaryWindow"}}
+		for i, keys := range windows {
+			win, exists := getMapAny(rl, keys[:]...)
 			if !exists {
 				continue
 			}
@@ -162,16 +161,40 @@ func routingWeeklyMetadata(doc map[string]any, now time.Time) (time.Time, int, t
 			}
 			at := time.Unix(int64(reset), 0).UTC()
 			if at.After(now) && at.Sub(now) <= time.Duration(seconds)*time.Second+time.Hour {
-				var remaining *float64
-				if used, known := getFloatAny(win, "used_percent", "usedPercent"); known && !math.IsNaN(used) && !math.IsInf(used, 0) && used >= 0 && used <= 100 {
-					value := 100 - used
-					remaining = &value
-				}
-				return at, seconds, now, remaining
+				return at, seconds, now, generationRemaining(win), seatFromOtherWindow(rl, windows[1-i][:], now)
 			}
 		}
 	}
-	return time.Time{}, 0, time.Time{}, nil
+	return time.Time{}, 0, time.Time{}, nil, generationSeatUnknown
+}
+
+func generationRemaining(window map[string]any) *float64 {
+	if used, ok := getFloatAny(window, "used_percent", "usedPercent"); ok && used >= 0 && used <= 100 {
+		remaining := 100 - used
+		return &remaining
+	}
+	return nil
+}
+
+func seatFromOtherWindow(rateLimit map[string]any, keys []string, now time.Time) generationSeat {
+	for _, key := range keys {
+		value, present := rateLimit[key]
+		if !present {
+			continue
+		}
+		if value == nil {
+			return generationSeatPremium
+		}
+		if window, ok := value.(map[string]any); ok {
+			seconds, _ := getFloatAny(window, "limit_window_seconds", "limitWindowSeconds")
+			reset, ok := getIntAny(window, "reset_at", "resetAt")
+			if seconds == 18000 && ok && time.Unix(int64(reset), 0).After(now) && generationRemaining(window) != nil {
+				return generationSeatStandard
+			}
+		}
+		break
+	}
+	return generationSeatUnknown
 }
 
 // --- flexible map helpers (mirror codex-quota-scheduler's getMap/getInt/getFloat64) ---

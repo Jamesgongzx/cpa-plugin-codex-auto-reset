@@ -2,21 +2,21 @@
 
 ## Owner weekly metadata variant
 
-The current owner build `0.1.15-health.1` adds authentication observation to the reviewed `0.1.14-weekly.1` baseline, which is based on official 0.1.14 at `a26b99522261ed588c053c005e35dde34ee4097f`. The earlier canceled reset-attempt behavior was reverted by `1fd4f02a4bc17d08fb5de9b61b96a81eb6a7a23e` and remains absent. That weekly-metadata baseline retains `weekly_reset_at`, `weekly_window_seconds` and `weekly_observed_at` from the existing generation-usage GET in `Snapshot`, then carries those fields through existing patrol/confirm/verify persistence. Code-review windows and missing or invalid reset data do not become generation weekly facts.
+The owner build `0.1.15-health.1` added authentication observation to the reviewed `0.1.14-weekly.1` baseline, which is based on official 0.1.14 at `a26b99522261ed588c053c005e35dde34ee4097f`. The earlier canceled reset-attempt behavior was reverted by `1fd4f02a4bc17d08fb5de9b61b96a81eb6a7a23e` and remains absent. That weekly-metadata baseline retains `weekly_reset_at`, `weekly_window_seconds` and `weekly_observed_at` from the existing generation-usage GET in `Snapshot`, then carries those fields through existing patrol/confirm/verify persistence. Code-review windows and missing or invalid reset data do not become generation weekly facts.
 
-No provider call, polling schedule, credential handling, consume logic, retry behavior or reset-history rule is added or changed. The router consumes the existing state file read only, joining the account keys by the host's auth index. A normal existing patrol is required after replacement before fresh weekly facts exist. Keep the same state location, persisted monitored-account indexes and settings. Only one AutoReset instance should consume credits. The private deployment bundle pins this build and contains exact stopped-state installation, rollback and independent acceptance evidence; it is not an official upstream release.
+The owner build `0.1.18-exact-minute.1` adds the automatic redemption decision described below. Confirmation uses the existing generation-usage request and expiry schedule. The router reads the existing state file and joins account keys by the host's auth index. A normal patrol is required after replacement before fresh weekly facts exist. Keep the same state location, persisted monitored-account indexes and settings. Only one AutoReset instance should consume credits.
 
 The reserve metadata variant also retains nullable, exact `generation_weekly_remaining_pct` from that same generation weekly window. Missing, invalid and code-review-only usage stays unknown. The legacy rounded `weekly_pct` remains unchanged for existing reset behavior and must not be used as proof for a reserve. Existing patrol/confirm/verify copies and persists the added value without another request or refresh owner. The [recovery and reserve task](https://github.com/Jamesgongzx/cliproxy-reset-aware-routing/blob/main/docs/tasks/2026-11-14-recovery-and-reserve/task.md) owns source acceptance and the separately approved restart.
 
 `codex-auto-reset` is a CLIProxyAPI (CPA) dynamic library plugin that
-automatically redeems the soonest-expiring Codex "Reset Bank" credit on each
-enabled account before it expires, so no credit is ever lost to forgetfulness.
+automatically evaluates the soonest-expiring Codex "Reset Bank" credit on each
+enabled account before it expires.
 
 Codex/ChatGPT accounts accumulate rate-limit reset credits that a user can
 manually redeem to reset their weekly rate-limit window. These credits expire,
 and the expiry window is easy to miss. This plugin watches each enabled
-account and redeems the credit a configurable amount of time before it would
-otherwise expire.
+account and checks whether redemption is worthwhile at a configurable time before
+expiry.
 
 The plugin is otherwise **independent of CPA's core behavior**. It does not
 participate in CPA's account selection, request routing, or circuit breaking.
@@ -34,7 +34,8 @@ ARMED      → sleep directly to the trigger time T = expiry − trigger_lead_ti
              (no polling); on wake, enter CONFIRMING
 CONFIRMING → re-list credits; validate the pinned target is still available,
              unexpired, and due; if early, re-arm the same ID at its fresh T;
-             otherwise fetch usage, mint a redeem_request_id, enter RESETTING
+             otherwise fetch current generation usage; if the policy qualifies,
+             mint a redeem_request_id and enter RESETTING
 RESETTING  → POST /consume with {redeem_request_id, credit_id}; on success
              enter VERIFYING; on transient error retry (same idempotency key,
              1/2/5/10/30 min backoff, max 5); on 4xx or no_credit stop
@@ -48,6 +49,18 @@ is redeemed, removed, or expired, even if another credit is already due. A
 missing target ID also abandons the cycle. Credits with no expiry are never
 automatically redeemed; if the pinned target becomes non-expiring, that cycle
 is abandoned. The next IDLE patrol can schedule a new cycle normally.
+
+At automatic confirmation, the plugin uses the generation quota response to
+identify the seat. A valid five-hour window identifies a Standard seat. A
+valid weekly window paired with an explicit null identifies a Premium seat.
+Missing quota or an unrecognized window leaves the credit unspent.
+
+- Standard: redeem when weekly quota is below 100%.
+- Premium: redeem when weekly quota is below 100% and the share of quota restored
+  is at least the fraction of a seven-day week added before the next free reset.
+  For example, at 90% remaining, restoring 10% qualifies when the next free
+  reset is at least 6 days, 7 hours and 12 minutes away. The comparison uses the
+  exact reset timestamp, including minutes, and equality qualifies.
 
 **Check** (including Check All) pulls only IDLE accounts to an immediate
 patrol; it never authorizes an early reset. Accounts inside an active cycle

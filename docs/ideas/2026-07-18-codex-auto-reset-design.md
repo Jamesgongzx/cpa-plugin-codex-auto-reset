@@ -1,4 +1,6 @@
-# Codex Auto Reset — Design Spec
+# Original Codex Auto Reset design
+
+This July 2026 proposal predates the current redemption rules. See the [README](../../README.md) for current behavior and the [original implementation checklist](https://github.com/Jamesgongzx/cpa-plugin-codex-auto-reset/blob/81dc6f3d9f229e9f74dc1c0930b8d80887b9087f/docs/superpowers/plans/2026-07-18-codex-auto-reset.md) for the historical steps.
 
 - **Date**: 2026-07-18
 - **Status**: Approved (pending spec review)
